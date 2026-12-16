@@ -44,6 +44,10 @@ const NODE_PORT = parseInt(process.env.NODE_PORT || CFG.port || '9899', 10);
 const MODES = ['inbound', 'outbound', 'both'];
 const MODE = MODES.includes(String(process.env.NODE_MODE || CFG.mode || 'both').toLowerCase()) ? String(process.env.NODE_MODE || CFG.mode || 'both').toLowerCase() : 'both';
 const bootTime = Date.now();
+// Panel link health (outbound poll). Used by the public health check at "/" (Uptime Kuma etc.).
+const panelLink = { connected: false, lastPoll: 0, error: '' };
+const LINK_STALE_MS = 60000; // poll long-polls up to ~45s, so >60s without a success = link down
+const linkUp = () => panelLink.connected && (Date.now() - panelLink.lastPoll) < LINK_STALE_MS;
 
 // ------------------------------------------------------------------ eggs
 const MC_JAR = {
@@ -252,9 +256,17 @@ async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname, q = url.searchParams, method = req.method;
 
-  if (!authorized(req)) return send(res, 401, { ok: false, msg: 'Unauthorized' });
+  // Public health check (no auth) for Uptime Kuma: 200 = node up AND connected to the panel, 503 = panel link down.
+  // inbound mode has no outbound link, so it is simply "up" while the daemon answers.
+  if ((method === 'GET' || method === 'HEAD') && p === '/') {
+    const needsLink = MODE !== 'inbound';
+    const connected = needsLink ? linkUp() : true;
+    if (authorized(req)) // the panel itself: keep the full legacy response (plus link info)
+      return send(res, 200, { ok: true, online: true, versionFamily: VERSION_FAMILY, versionRelease: VERSION_RELEASE, remote: NODE_ID, service: 'BOTNEXAHOST node daemon (node.js)', mode: MODE, panelConnected: connected });
+    return send(res, connected ? 200 : 503, { ok: connected, online: true, panelConnected: connected, mode: MODE, uptime: fmtUptime(Date.now() - bootTime), version: VERSION_RELEASE, ...(connected ? {} : { msg: 'Node is running but not connected to the panel' }) });
+  }
 
-  if (method === 'GET' && p === '/') return send(res, 200, { ok: true, online: true, versionFamily: VERSION_FAMILY, versionRelease: VERSION_RELEASE, remote: NODE_ID, service: 'BOTNEXAHOST node daemon (node.js)' });
+  if (!authorized(req)) return send(res, 401, { ok: false, msg: 'Unauthorized' });
   if (method === 'GET' && (p === '/stats' || p === '/node/stats')) return send(res, 200, await nodeStats());
 
   if (method === 'POST' && p === '/node/server/create') {
@@ -551,12 +563,13 @@ async function reverseLoop() {
     try {
       const r = await fetch(base + '/api/node/poll', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: auth },
         body: JSON.stringify({ nodeId: NODE_ID, version: VERSION_RELEASE, stats: await nodeStats() }), signal: AbortSignal.timeout(45000) });
-      if (r.status === 401) { say('401', 'panel rejected this node\'s key. Press Configure in the panel and run the new command.'); await sleep(15000); continue; }
-      if (!r.ok) { say('http' + r.status, `panel answered HTTP ${r.status}, retrying...`); await sleep(5000); continue; }
+      if (r.status === 401) { panelLink.connected = false; panelLink.error = 'key rejected'; say('401', 'panel rejected this node\'s key. Press Configure in the panel and run the new command.'); await sleep(15000); continue; }
+      if (!r.ok) { panelLink.connected = false; panelLink.error = 'HTTP ' + r.status; say('http' + r.status, `panel answered HTTP ${r.status}, retrying...`); await sleep(5000); continue; }
       const j = await r.json();
+      panelLink.connected = true; panelLink.lastPoll = Date.now(); panelLink.error = '';
       say('ok', 'connected to the panel (outbound). The panel can now manage this node even without an open port.');
       for (const job of j.jobs || []) runJob(job, base, auth);
-    } catch (e) { say('err', `cannot reach the panel (${e.message}), retrying...`); await sleep(5000); }
+    } catch (e) { panelLink.connected = false; panelLink.error = String(e.message || e); say('err', `cannot reach the panel (${e.message}), retrying...`); await sleep(5000); }
   }
 }
 
